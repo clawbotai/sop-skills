@@ -53,8 +53,9 @@ description: >-
 ```
 单次调用可用 `--providers a,b` 覆盖；过滤后无候选时直接报错。
 
-## 5. 执行步骤与必含回执
+## 5. 首次使用自检与执行步骤
 
+0. **首次使用自动探查**：若本机尚无 `~/.config/sop-dev/inventory.json`（例如未通过 `install.sh` 安装），**先执行一次** `python3 ~/.agents/skills/sop-dev/sop_cast.py probe --save`，完整探查本机已安装 CLI Agent 的可用模型列表，并提示用户 `routing.json` 中是否存在失效模型。
 1. **确定环节**：默认四步全跑；按用户要求裁剪或覆写（`--to` / `--tier` / `--model` / `--effort` / `--avoid` / `--providers` / `--scope` / `--files` / `--timeout` / `--stall-timeout` / `--no-cooldown`）。
 2. **写任务单**：把目标、不要动的、上一步结论/实测证据、验收标准写进临时任务文件。
 3. **执行**：
@@ -69,6 +70,6 @@ description: >-
 ## 6. 辅助命令
 
 - 查看候选顺序（含宿主避让、冷却与合规过滤）：`sop_cast.py plan <stage> [目录]`
-- 探查本机所有可用 Agent 工具的模型列表并校验 `routing.json`：`sop_cast.py probe [--json]`
+- 探查本机所有已安装 CLI Agent 的完整模型列表并落盘：`sop_cast.py probe --save [--json]`
 - 查看/清除冷却状态：`sop_cast.py cooldown [clear]`
 - 离线自测：`sop_cast.py selftest`

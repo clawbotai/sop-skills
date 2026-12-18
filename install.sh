@@ -46,4 +46,9 @@ for skill_dir in "${REPO_DIR}"/skills/*; do
   fi
 done
 
+if [ -f "${CANONICAL_DIR}/sop-dev/sop_cast.py" ]; then
+  echo "[install] probing installed CLI agents & models..."
+  python3 "${CANONICAL_DIR}/sop-dev/sop_cast.py" probe --save || echo "[install] warning: probe failed (ensure agent-cast is set up)"
+fi
+
 echo "[install] done."

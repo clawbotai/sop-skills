@@ -31,6 +31,7 @@ ROUTING_PATH = SCRIPT_DIR / "routing.json"
 STATE_DIR = Path(os.path.expanduser("~/.config/sop-dev"))
 RUNS_PATH = STATE_DIR / "runs.json"
 COOLDOWNS_PATH = STATE_DIR / "cooldowns.json"
+INVENTORY_PATH = STATE_DIR / "inventory.json"
 POLICY_FILENAME = ".sop-dev.json"
 
 # Informational [cast] lines that must never drive classification.
@@ -540,6 +541,72 @@ def stage_avoid(args: argparse.Namespace, routing: Dict[str, Any]) -> Tuple[List
     return avoid_m, avoid_p
 
 
+def probe_codex_local_models() -> Tuple[List[str], Optional[str]]:
+    """Read cached model slugs from ~/.codex/models_cache.json and default model from config.toml."""
+    models: List[str] = []
+    default_model: Optional[str] = None
+    cache_path = Path(os.path.expanduser("~/.codex/models_cache.json"))
+    if cache_path.is_file():
+        try:
+            data = json.loads(cache_path.read_text(encoding="utf-8", errors="replace"))
+            items = data.get("models", data) if isinstance(data, dict) else data
+            if isinstance(items, list):
+                for item in items:
+                    slug = item.get("slug") or item.get("id") if isinstance(item, dict) else (item if isinstance(item, str) else None)
+                    if slug and slug not in models:
+                        models.append(slug)
+        except Exception:
+            pass
+    cfg_path = Path(os.path.expanduser("~/.codex/config.toml"))
+    if cfg_path.is_file():
+        try:
+            m = re.search(r'^\s*model\s*=\s*"([^"]+)"', cfg_path.read_text(encoding="utf-8", errors="replace"), re.M)
+            if m:
+                default_model = m.group(1).strip()
+        except Exception:
+            pass
+    return models, default_model
+
+
+def probe_zcode_local_models() -> List[str]:
+    """Read configured model IDs from ~/.zcode/v2/provider_config.json (never touches credentials)."""
+    models: List[str] = []
+    cfg_path = Path(os.path.expanduser("~/.zcode/v2/provider_config.json"))
+    if not cfg_path.is_file():
+        return models
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+        def walk(obj: Any) -> None:
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    if any(s in k.lower() for s in ("key", "token", "secret", "password", "cookie", "auth")):
+                        continue
+                    if k in ("modelId", "model_id", "defaultModel") and isinstance(v, str) and v.strip():
+                        if v.strip() not in models:
+                            models.append(v.strip())
+                    else:
+                        walk(v)
+            elif isinstance(obj, list):
+                for item in obj:
+                    walk(item)
+        walk(data)
+    except Exception:
+        pass
+    return models
+
+
+def probe_claude_local_models() -> Optional[str]:
+    cfg_path = Path(os.path.expanduser("~/.claude/settings.json"))
+    if not cfg_path.is_file():
+        return None
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+        m = data.get("model")
+        return m.strip() if isinstance(m, str) and m.strip() else None
+    except Exception:
+        return None
+
+
 def probe_dsh_desktop_models() -> Dict[str, List[str]]:
     """Read model IDs from ~/.dsh/profiles/desktop/cordis.patch.yml (never touches credentials)."""
     patch_path = Path(os.path.expanduser("~/.dsh/profiles/desktop/cordis.patch.yml"))
@@ -615,12 +682,34 @@ def cmd_probe(args: argparse.Namespace, routing: Dict[str, Any], available: List
         efforts_line = next((l.split("：", 1)[1].strip() for l in out.splitlines() if l.startswith("深度：")), "")
         discovered = [x.strip() for x in models_line.split("、") if x.strip()] if models_line else []
         efforts = [x.strip() for x in efforts_line.split("、") if x.strip()] if efforts_line else []
+        source = "cast.py models" if discovered else "none"
+        default_model: Optional[str] = None
+
+        if member == "codex" and not discovered:
+            local_models, default_model = probe_codex_local_models()
+            if local_models:
+                discovered = local_models
+                source = "~/.codex/models_cache.json"
+            if not efforts:
+                efforts = ["low", "medium", "high", "xhigh"]
+        elif member == "zcode" and not discovered:
+            local_models = probe_zcode_local_models()
+            if local_models:
+                discovered = local_models
+                source = "~/.zcode/v2/provider_config.json"
+        elif member == "claude" and not discovered:
+            default_model = probe_claude_local_models()
+            if default_model:
+                discovered = [default_model]
+                source = "~/.claude/settings.json"
+
         configured = configured_by_member.get(member, [])
         stale = [m for m in configured if discovered and m not in discovered]
         extra = [m for m in discovered if m not in configured]
         member_cds = [k for k in cooldowns if k == f"member:{member}" or k.startswith(f"pair:{member}:")]
         entry: Dict[str, Any] = {
-            "auto_list": bool(discovered),
+            "source": source,
+            "default_model": default_model,
             "discovered_models": discovered,
             "efforts": efforts,
             "configured_in_routing": configured,
@@ -634,6 +723,14 @@ def cmd_probe(args: argparse.Namespace, routing: Dict[str, Any], available: List
                 entry["desktop_profile_models"] = desktop_sections
         report[member] = entry
 
+    if args.save:
+        payload = {
+            "probed_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "available_members": available,
+            "members": report,
+        }
+        save_json(INVENTORY_PATH, payload)
+
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
@@ -641,19 +738,24 @@ def cmd_probe(args: argparse.Namespace, routing: Dict[str, Any], available: List
     for member, info in report.items():
         cd_tag = f" [冷却中: {', '.join(info['active_cooldowns'])}]" if info["active_cooldowns"] else ""
         print(f"=== {member}{cd_tag} ===")
-        if info["auto_list"]:
-            print(f"  可用模型 ({len(info['discovered_models'])}): {', '.join(info['discovered_models'])}")
+        if info["discovered_models"]:
+            src_tag = f" (来源: {info['source']})" if info["source"] != "cast.py models" else ""
+            print(f"  可用模型 ({len(info['discovered_models'])}){src_tag}: {', '.join(info['discovered_models'])}")
+            if info.get("default_model"):
+                print(f"  当前默认: {info['default_model']}")
             if info["efforts"]:
                 print(f"  支持深度: {', '.join(info['efforts'])}")
             if info["stale_in_routing"]:
                 print(f"  [警告] routing.json 中已失效模型: {', '.join(info['stale_in_routing'])}")
         else:
-            print("  可用模型: 该工具不支持自动列举（沿用 routing.json 或默认模型）")
+            print("  可用模型: 暂未探查到模型清单（沿用 routing.json 或默认模型）")
         if info["configured_in_routing"]:
             print(f"  routing.json 已配: {', '.join(info['configured_in_routing'])}")
         if info.get("desktop_profile_models"):
             for sec, mods in info["desktop_profile_models"].items():
-                print(f"  desktop profile ({sec}, {len(mods)}): {', '.join(mods)}")
+                print(f"  dsh desktop profile ({sec}, {len(mods)}): {', '.join(mods)}")
+    if args.save:
+        print(f"\n[sop-dev] 已保存本机 CLI 模型清单至 {INVENTORY_PATH}")
     return 0
 
 
@@ -921,8 +1023,9 @@ def main() -> int:
     p_cd = sub.add_parser("cooldown", help="查看或清除冷却状态")
     p_cd.add_argument("action", nargs="?", choices=["show", "clear"], default="show")
 
-    p_probe = sub.add_parser("probe", help="探查本机所有可用 Agent 工具的模型列表并校验 routing.json")
+    p_probe = sub.add_parser("probe", help="探查本机所有可用 CLI Agent 工具的完整模型列表并校验 routing.json")
     p_probe.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    p_probe.add_argument("--save", action="store_true", help="将探查结果保存到 ~/.config/sop-dev/inventory.json")
 
     sub.add_parser("selftest", help="离线自测失败分类、冷却降权与合规守卫")
 
