@@ -540,6 +540,64 @@ def stage_avoid(args: argparse.Namespace, routing: Dict[str, Any]) -> Tuple[List
     return avoid_m, avoid_p
 
 
+def cmd_probe(args: argparse.Namespace, routing: Dict[str, Any], available: List[str]) -> int:
+    """Probe available models and effort levels for all installed agent-cast members."""
+    cast_script = os.path.expanduser(routing["cast_script"])
+    cooldowns = load_active_cooldowns()
+    configured_by_member: Dict[str, List[str]] = {}
+    for tier_entries in routing.get("tiers", {}).values():
+        for e in tier_entries:
+            m = e["member"]
+            if e.get("model"):
+                configured_by_member.setdefault(m, [])
+                if e["model"] not in configured_by_member[m]:
+                    configured_by_member[m].append(e["model"])
+
+    report: Dict[str, Any] = {}
+    for member in available:
+        proc = subprocess.run(
+            [sys.executable, cast_script, "models", member],
+            capture_output=True, text=True, timeout=30,
+        )
+        out = (proc.stdout + "\n" + proc.stderr).strip()
+        models_line = next((l.split("：", 1)[1].strip() for l in out.splitlines() if l.startswith("模型：")), "")
+        efforts_line = next((l.split("：", 1)[1].strip() for l in out.splitlines() if l.startswith("深度：")), "")
+        discovered = [x.strip() for x in models_line.split("、") if x.strip()] if models_line else []
+        efforts = [x.strip() for x in efforts_line.split("、") if x.strip()] if efforts_line else []
+        configured = configured_by_member.get(member, [])
+        stale = [m for m in configured if discovered and m not in discovered]
+        extra = [m for m in discovered if m not in configured]
+        member_cds = [k for k in cooldowns if k == f"member:{member}" or k.startswith(f"pair:{member}:")]
+        report[member] = {
+            "auto_list": bool(discovered),
+            "discovered_models": discovered,
+            "efforts": efforts,
+            "configured_in_routing": configured,
+            "stale_in_routing": stale,
+            "unconfigured_available": extra,
+            "active_cooldowns": member_cds,
+        }
+
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+
+    for member, info in report.items():
+        cd_tag = f" [冷却中: {', '.join(info['active_cooldowns'])}]" if info["active_cooldowns"] else ""
+        print(f"=== {member}{cd_tag} ===")
+        if info["auto_list"]:
+            print(f"  可用模型 ({len(info['discovered_models'])}): {', '.join(info['discovered_models'])}")
+            if info["efforts"]:
+                print(f"  支持深度: {', '.join(info['efforts'])}")
+            if info["stale_in_routing"]:
+                print(f"  [警告] routing.json 中已失效模型: {', '.join(info['stale_in_routing'])}")
+        else:
+            print("  可用模型: 该工具不支持自动列举（沿用 routing.json 或默认模型）")
+        if info["configured_in_routing"]:
+            print(f"  routing.json 已配: {', '.join(info['configured_in_routing'])}")
+    return 0
+
+
 def cmd_cooldown(args: argparse.Namespace) -> int:
     if args.action == "clear":
         if COOLDOWNS_PATH.exists():
@@ -804,11 +862,16 @@ def main() -> int:
     p_cd = sub.add_parser("cooldown", help="查看或清除冷却状态")
     p_cd.add_argument("action", nargs="?", choices=["show", "clear"], default="show")
 
+    p_probe = sub.add_parser("probe", help="探查本机所有可用 Agent 工具的模型列表并校验 routing.json")
+    p_probe.add_argument("--json", action="store_true", help="输出 JSON 格式")
+
     sub.add_parser("selftest", help="离线自测失败分类、冷却降权与合规守卫")
 
     args = parser.parse_args()
     if args.subcmd == "selftest":
         return cmd_selftest(routing)
+    if args.subcmd == "probe":
+        return cmd_probe(args, routing, available)
     if args.subcmd == "cooldown":
         return cmd_cooldown(args)
     if args.subcmd == "plan":

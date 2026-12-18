@@ -69,5 +69,6 @@ description: >-
 ## 6. 辅助命令
 
 - 查看候选顺序（含宿主避让、冷却与合规过滤）：`sop_cast.py plan <stage> [目录]`
+- 探查本机所有可用 Agent 工具的模型列表并校验 `routing.json`：`sop_cast.py probe [--json]`
 - 查看/清除冷却状态：`sop_cast.py cooldown [clear]`
 - 离线自测：`sop_cast.py selftest`
