@@ -1,6 +1,6 @@
 {
   "version": 4,
-  "cast_script": "~/.gemini/config/skills/agent-cast/cast.py",
+  "cast_script": "~/.agents/skills/agent-cast/cast.py",
   "cast_config": "~/.config/agent-cast/config.json",
 
   "default_policy": {

@@ -33,9 +33,10 @@ sop-skills/
 ./install.sh
 ```
 
-脚本会将：
+脚本会自动完成以下流程：
+- **检查并默认安装 `agent-cast`**：若本机未安装 `agent-cast`，自动从官方仓库（`https://github.com/KKKKhazix/khazix-skills`）安装到 `~/.agents/skills/agent-cast`、软链到各 Agent 工具目录，并执行 `cast.py setup`（如无配置）与 `cast.py show` 检查可用性（可用 `--skip-agent-cast` 跳过或 `--agent-cast-repo` 指定源）
 - `skills/<name>` 同步到主目录 `~/.agents/skills/<name>`
-- 自动软链到本机已安装的各 Agent 工具目录（`~/.gemini/config/skills`、`~/.codex/skills`、`~/.claude/skills`、`~/.zcode/skills`、`~/.dsh/skills`）
+- 自动软链到本机已安装的各 Agent 工具目录（`~/.gemini/config/skills`、`~/.codex/skills`、`~/.claude/skills`、`~/.zcode/skills`、`~/.dsh/skills`、`~/.workbuddy/skills`、`~/.codebuddy/skills`、`~/Doubao/skills`）
 - `skills/<name>/scenes/*` 同步到 `~/.config/agent-cast/scenes/`
 
 安装脚本使用 Bash 和 Python 3.9+ 标准库。先用 `./install.sh --dry-run` 查看计划，预览不会写文件或启动探查。相同内容和已指向目标的软链会跳过。主技能目录、工具目录下的同名项或场景文件不一致时，脚本在写入前停止。确认要升级或替换后可用 `./install.sh --force`，每个冲突项先改名为 `*.bak.<timestamp>`。两项可组合预览备份计划。

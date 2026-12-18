@@ -56,7 +56,9 @@ description: >-
 
 ## 5. 首次使用自检与执行步骤
 
-0. **首次使用自动探查**：若本机尚无 `~/.config/sop-dev/inventory.json`（例如未通过 `install.sh` 安装），**先执行一次** `python3 ~/.agents/skills/sop-dev/sop_cast.py probe --save`，查看每个成员的探查状态。仅 `ok`（工具明确列出模型）能提示失效。`cached_only` 仅有本地缓存或配置，`unsupported` 未返回可解析的清单，`failed` 探查失败且无本地清单。超时或非零退出会记录错误并继续，合规信号会标记 `compliance_stop`、立即停止并报错。
+0. **前置依赖 `agent-cast` 检查与首次探查**：
+   - 先检查 `~/.agents/skills/agent-cast/cast.py`（或 `~/.gemini/config/skills/agent-cast/cast.py`）是否存在；若未安装，帮助用户从官方仓库默认安装到 `~/.agents/skills/agent-cast`（`git clone --depth 1 https://github.com/KKKKhazix/khazix-skills.git` 取 `agent-cast/` 目录），再依次执行 `cast.py setup` 与 `cast.py show` 确认可用。
+   - 若本机尚无 `~/.config/sop-dev/inventory.json`（例如未通过 `install.sh` 安装），**执行一次** `python3 ~/.agents/skills/sop-dev/sop_cast.py probe --save`，查看每个成员的探查状态。仅 `ok`（工具明确列出模型）能提示失效。`cached_only` 仅有本地缓存或配置，`unsupported` 未返回可解析的清单，`failed` 探查失败且无本地清单。超时或非零退出会记录错误并继续，合规信号会标记 `compliance_stop`、立即停止并报错。
 1. **确定环节**：默认四步全跑；按用户要求裁剪或覆写（`--to` / `--tier` / `--model` / `--effort` / `--avoid` / `--providers` / `--scope` / `--files` / `--timeout` / `--stall-timeout` / `--no-cooldown`）。
 2. **写任务单**：把目标、不要动的、上一步结论/实测证据、验收标准写进临时任务文件。
 3. **执行**：

@@ -26,6 +26,17 @@ def load_json(path: Path, default: Any = None) -> Any:
 def load_routing() -> Dict[str, Any]:
     routing = load_json(ROUTING_PATH)
     routing.update(load_json(STATE_DIR / "routing.json", {}))
+    configured = Path(routing.get("cast_script", "")).expanduser()
+    if not configured.is_file():
+        for fallback in (
+            Path.home() / ".agents/skills/agent-cast/cast.py",
+            Path.home() / ".gemini/config/skills/agent-cast/cast.py",
+            Path.home() / ".codex/skills/agent-cast/cast.py",
+            Path.home() / ".claude/skills/agent-cast/cast.py",
+        ):
+            if fallback.is_file():
+                routing["cast_script"] = str(fallback)
+                break
     return routing
 
 

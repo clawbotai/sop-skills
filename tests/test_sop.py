@@ -277,9 +277,45 @@ class InstallTests(LocalCase):
         self.link = self.home / ".codex/skills/sop-dev"
         self.link.parent.mkdir(parents=True)
         self.target = self.home / ".agents/skills/sop-dev"
+        self.mock_repo = self.root / "mock-khazix"
+        ac = self.mock_repo / "agent-cast"
+        ac.mkdir(parents=True)
+        (ac / "cast.py").write_text(
+            "import json, pathlib, sys\n"
+            "cmd = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+            "cfg = pathlib.Path.home() / '.config/agent-cast/config.json'\n"
+            "if cmd == 'setup':\n"
+            "    cfg.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    cfg.write_text(json.dumps({'members': {}}))\n"
+            "    print('setup ok')\n"
+            "elif cmd == 'show':\n"
+            "    print('show ok')\n"
+            "elif cmd == 'models':\n"
+            "    print('模型：mock-model')\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "init", "-q"], cwd=self.mock_repo, check=True)
+        subprocess.run(["git", "add", "."], cwd=self.mock_repo, check=True)
+        subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"],
+                       cwd=self.mock_repo, check=True)
 
     def install(self, *args):
-        return subprocess.run(["bash", str(ROOT / "install.sh"), *args], capture_output=True, text=True)
+        return subprocess.run(
+            ["bash", str(ROOT / "install.sh"), "--agent-cast-repo", str(self.mock_repo), *args],
+            capture_output=True, text=True,
+        )
+
+    def test_auto_installs_and_checks_agent_cast(self):
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cast_py = self.home / ".agents/skills/agent-cast/cast.py"
+        self.assertTrue(cast_py.is_file())
+        self.assertEqual((self.home / ".codex/skills/agent-cast").resolve(), cast_py.parent)
+        self.assertTrue((self.home / ".config/agent-cast/config.json").is_file())
+        self.assertIn("依赖检查 agent-cast 正常可用", result.stdout)
+        again = self.install()
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("依赖检查 agent-cast 已安装", again.stdout)
 
     def test_dry_run_no_files(self):
         before = list(self.home.rglob("*"))
