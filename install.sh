@@ -12,6 +12,9 @@ AGENT_DIRS=(
   "${HOME}/.claude/skills"
   "${HOME}/.zcode/skills"
   "${HOME}/.dsh/skills"
+  "${HOME}/.workbuddy/skills"
+  "${HOME}/.codebuddy/skills"
+  "${HOME}/Doubao/skills"
 )
 
 mkdir -p "${CANONICAL_DIR}" "${SCENES_DEST}"

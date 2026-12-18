@@ -569,6 +569,25 @@ def probe_dsh_desktop_models() -> Dict[str, List[str]]:
                 mid = m_id.group(1).strip()
                 if mid not in sections.get("dsh-connect-workbuddy", []):
                     sections.setdefault("dsh-connect-workbuddy", []).append(mid)
+
+    # Also collect doubao models referenced in desktop subagent/model-selection config
+    for m_db in re.finditer(r"provider:\s*doubao\s*\n\s*model:\s*([^\s\n]+)", text):
+        mid = m_db.group(1).strip()
+        if mid not in sections.get("doubao", []):
+            sections.setdefault("doubao", []).append(mid)
+
+    # Also collect DuMate (dsh-dumate-gateway) cloud models if installed
+    dumate_json = Path(os.path.expanduser("~/.dsh/profiles/desktop/node_modules/dsh-dumate-gateway/models.cloud.json"))
+    if dumate_json.is_file():
+        try:
+            ddata = json.loads(dumate_json.read_text(encoding="utf-8", errors="replace"))
+            items = ddata if isinstance(ddata, list) else ddata.get("models", ddata.get("data", []))
+            for item in items:
+                mid = item.get("id") if isinstance(item, dict) else (item if isinstance(item, str) else None)
+                if mid and mid not in sections.get("dumate", []):
+                    sections.setdefault("dumate", []).append(mid)
+        except Exception:
+            pass
     return sections
 
 
