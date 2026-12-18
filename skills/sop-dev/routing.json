@@ -8,13 +8,7 @@
     "blocked_providers": []
   },
 
-  "blocked_gemini_third_party_members": [
-    "opencode",
-    "openclaw",
-    "hermes",
-    "pi",
-    "grok"
-  ],
+  "allowed_gemini_members": ["antigravity", "gemini"],
 
   "cooldown_minutes": {
     "quota": 360,
