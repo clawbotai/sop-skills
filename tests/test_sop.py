@@ -277,7 +277,7 @@ class InstallTests(LocalCase):
         self.link = self.home / ".codex/skills/sop-dev"
         self.link.parent.mkdir(parents=True)
         self.target = self.home / ".agents/skills/sop-dev"
-        self.mock_repo = self.root / "mock-khazix"
+        self.mock_repo = self.home.parent / "mock-khazix"
         ac = self.mock_repo / "agent-cast"
         ac.mkdir(parents=True)
         (ac / "cast.py").write_text(
