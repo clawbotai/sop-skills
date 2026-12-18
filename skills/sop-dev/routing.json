@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "cast_script": "~/.gemini/config/skills/agent-cast/cast.py",
   "cast_config": "~/.config/agent-cast/config.json",
 
@@ -7,6 +7,14 @@
     "allowed_providers": null,
     "blocked_providers": []
   },
+
+  "blocked_gemini_third_party_members": [
+    "opencode",
+    "openclaw",
+    "hermes",
+    "pi",
+    "grok"
+  ],
 
   "cooldown_minutes": {
     "quota": 360,
@@ -18,7 +26,10 @@
     "codex": "openai",
     "zcode": "zhipu",
     "minimax": "minimax",
-    "dsh": "deepseek"
+    "dsh": "deepseek",
+    "antigravity": "google",
+    "gemini": "google",
+    "claude": "anthropic"
   },
 
   "failure_patterns": {
@@ -77,9 +88,9 @@
       {"member": "codex", "provider": "openai", "model": "gpt-6.3-astra", "effort": "high"},
       {"member": "codex", "provider": "openai", "model": "gpt-6.2-sol", "effort": "high"},
       {"member": "codex", "provider": "openai", "model": null, "effort": "high"},
-      {"member": "zcode", "provider": "zhipu", "model": null, "effort": "high"},
       {"member": "minimax", "provider": "zhipu", "model": "custom_provider:zhipu-ai-coding-plan/glm-5.4", "effort": "high"},
       {"member": "minimax", "provider": "minimax", "model": "minimax/MiniMax-M4", "effort": "high"},
+      {"member": "zcode", "provider": "zhipu", "model": null, "effort": "high"},
       {"member": "dsh", "provider": "deepseek", "model": "[\"deepseek-official\",\"deepseek-v4-pro\"]", "effort": "high"}
     ],
     "fast": [
@@ -100,7 +111,8 @@
       "writes": false,
       "scoped_diff": false,
       "timeout_minutes": 10,
-      "prefer_members": ["codex", "zcode", "minimax", "dsh"],
+      "stall_timeout_minutes": 3,
+      "prefer_members": ["codex", "minimax", "zcode", "dsh"],
       "fallback_to_fast": true
     },
     "dev": {
@@ -110,7 +122,8 @@
       "writes": true,
       "scoped_diff": false,
       "timeout_minutes": 25,
-      "prefer_members": ["codex", "zcode", "minimax", "dsh"],
+      "stall_timeout_minutes": 5,
+      "prefer_members": ["codex", "minimax", "zcode", "dsh"],
       "fallback_to_fast": true
     },
     "review": {
@@ -120,8 +133,9 @@
       "writes": false,
       "scoped_diff": true,
       "timeout_minutes": 10,
+      "stall_timeout_minutes": 3,
       "cross_check_against": "dev",
-      "prefer_members": ["zcode", "minimax", "dsh", "codex"],
+      "prefer_members": ["minimax", "zcode", "dsh", "codex"],
       "fallback_to_fast": true
     },
     "verify": {
@@ -131,6 +145,7 @@
       "writes": false,
       "scoped_diff": true,
       "timeout_minutes": 8,
+      "stall_timeout_minutes": 3,
       "prefer_members": ["minimax", "zcode", "dsh", "codex"],
       "fallback_to_fast": true
     }

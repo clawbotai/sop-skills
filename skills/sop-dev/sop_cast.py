@@ -3,11 +3,13 @@
 
 Features:
 - Stage -> tier pool -> ordered (member, model, provider) routing.
-- Real-time stderr progress streaming (never a silent black box).
+- Real-time stderr progress streaming & stall/idle timeout detection.
 - Failure classification solely from agent-cast's exit code & [cast] stderr lines.
+- Automatic host-agent detection for review cross-checking.
 - Short-term cooldowns for quota/timeout failures (demoted to tail, --no-cooldown to ignore).
-- Automatic subdirectory-scoped diff wrapper for review/verify inside monorepos.
+- Subdirectory and --files scoped diff wrapper for review/verify in dirty/monorepo workspaces.
 - Preserves stdout when agent-cast exit code 3 (read-only guardrail) fires.
+- Compliance guard: blocks routing Google/Gemini credentials through third-party ACP wrappers.
 """
 
 import argparse
@@ -35,6 +37,10 @@ POLICY_FILENAME = ".sop-dev.json"
 IGNORED_CAST_LINES = re.compile(r"^(已交给|不要对|.*答完了|追问或复核|已到这个场景的轮数上限|还在等|这个场景要带上改动内容)")
 # Informational [cast] lines worth forwarding live to stderr during execution.
 LIVE_CAST_LINES = re.compile(r"^(已交给|还在等|.*答完了|注意：|护栏已触发)")
+PROGRESS_LOG_RE = re.compile(r"进度日志：(\S+)")
+
+# Third-party ACP/CLI wrappers that must never carry Google/Gemini OAuth traffic.
+DEFAULT_BLOCKED_GEMINI_WRAPPERS = {"opencode", "openclaw", "hermes", "pi", "grok"}
 
 STOP = "stop"
 MODEL = "model"
@@ -63,7 +69,20 @@ def save_json(path: Path, data: Any) -> None:
     tmp.replace(path)
 
 
-# ---------------------------------------------------------------- availability
+# ---------------------------------------------------------------- host & availability
+
+def detect_host_member(explicit_me: Optional[str] = None) -> Optional[str]:
+    """Detect which agent tool is currently hosting this invocation."""
+    if explicit_me:
+        return None if explicit_me == "none" else explicit_me
+    if os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_CI") or os.environ.get("CODEX_SANDBOX"):
+        return "codex"
+    if os.environ.get("CLAUDECODE") or os.environ.get("CLAUDE_CODE_ENTRYPOINT"):
+        return "claude"
+    if os.environ.get("ANTIGRAVITY_AGENT") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID"):
+        return "antigravity"
+    return None
+
 
 def detect_available_members(cast_config_path: Path) -> List[str]:
     """Configured agent-cast members whose executable actually exists."""
@@ -79,7 +98,7 @@ def detect_available_members(cast_config_path: Path) -> List[str]:
     return available
 
 
-# ---------------------------------------------------------------- policy
+# ---------------------------------------------------------------- policy & compliance
 
 def find_project_policy(directory: str) -> Tuple[Optional[Path], Dict[str, Any]]:
     cur = Path(directory).expanduser().resolve()
@@ -113,6 +132,15 @@ def provider_allowed(provider: str, policy: Dict[str, Any]) -> bool:
     if allowed:
         return provider in allowed
     return True
+
+
+def violates_gemini_compliance(member: str, provider: str, model: Optional[str], routing: Dict[str, Any]) -> bool:
+    """Block routing Google/Gemini models through third-party ACP wrappers."""
+    blocked_wrappers = set(routing.get("blocked_gemini_third_party_members", DEFAULT_BLOCKED_GEMINI_WRAPPERS))
+    is_google = provider.lower() in ("google", "gemini", "antigravity") or bool(
+        model and re.search(r"gemini|antigravity", model, re.I)
+    )
+    return is_google and member in blocked_wrappers
 
 
 # ---------------------------------------------------------------- run records & cooldowns
@@ -202,16 +230,20 @@ def build_candidates(
     out: List[Dict[str, Any]] = []
     seen: set = set()
     filtered_by_policy: set = set()
+    filtered_by_compliance: set = set()
 
     def add(entry: Dict[str, Any], tier_tag: str, model: Optional[str] = None, effort: Optional[str] = None) -> None:
         member = entry["member"]
         if avail and member not in avail:
             return
         provider = entry.get("provider", "unknown")
+        m = model if model is not None else entry.get("model")
+        if violates_gemini_compliance(member, provider, m, routing):
+            filtered_by_compliance.add(f"{member}/{provider}/{m or 'default'}")
+            return
         if not provider_allowed(provider, policy):
             filtered_by_policy.add(f"{member}/{provider}")
             return
-        m = model if model is not None else entry.get("model")
         e = override_effort or effort or entry.get("effort")
         key = (member, m, e)
         if key in seen:
@@ -244,8 +276,8 @@ def build_candidates(
         pool("fast")
 
     # Cross-check: push candidates sharing the avoided member/provider to the end.
-    avoid_members = [m for m in (avoid_members or []) if m]
-    avoid_providers = [p for p in (avoid_providers or []) if p]
+    avoid_members = sorted({m for m in (avoid_members or []) if m})
+    avoid_providers = sorted({p for p in (avoid_providers or []) if p})
     if (avoid_members or avoid_providers) and not override_member:
         keep = [c for c in out if c["member"] not in avoid_members and c["provider"] not in avoid_providers]
         tail = [c for c in out if c not in keep]
@@ -273,12 +305,14 @@ def build_candidates(
             out = fresh + cooled
             notes.append("冷却降权（已排到末尾，可加 --no-cooldown 忽略）：" + "、".join(cooled_labels))
 
+    if filtered_by_compliance:
+        notes.append(f"合规拦截（禁止经第三方工具复用 Google/Gemini）：{sorted(filtered_by_compliance)}")
     if filtered_by_policy:
         notes.append(f"服务商策略（{policy.get('_source')}）过滤掉：{sorted(filtered_by_policy)}")
     return out, notes
 
 
-# ---------------------------------------------------------------- scoped diff for subdirectories
+# ---------------------------------------------------------------- scoped diff for subdirectories / --files
 
 def read_task_text(task_arg: str) -> str:
     p = Path(task_arg)
@@ -287,9 +321,14 @@ def read_task_text(task_arg: str) -> str:
     return task_arg
 
 
-def prepare_scoped_task(directory: str, task_arg: str, scope_path: Optional[str] = None) -> Tuple[str, List[str], Optional[str]]:
-    """If directory is a subdir of a larger git repo (or --scope is set), build a scoped .diff so
-    agent-cast skips attaching unrelated parent-repo diffs. Returns (effective_task_arg, temp_files, note)."""
+def prepare_scoped_task(
+    directory: str,
+    task_arg: str,
+    scope_path: Optional[str] = None,
+    files_arg: Optional[str] = None,
+) -> Tuple[str, List[str], Optional[str]]:
+    """Build a scoped .diff when --files, --scope, or a git subdirectory is used so
+    agent-cast skips attaching unrelated diffs from dirty/monorepo workspaces."""
     task_text = read_task_text(task_arg)
     if re.search(r"diff --git|^@@ |\.(?:diff|patch)\b", task_text, re.M):
         return task_arg, [], None
@@ -304,20 +343,20 @@ def prepare_scoped_task(directory: str, task_arg: str, scope_path: Optional[str]
 
     git_root = Path(top_proc.stdout.strip()).resolve()
     is_subdir = resolved_dir != git_root
-    if not is_subdir and not scope_path:
+    file_list = [f.strip() for f in (files_arg or "").split(",") if f.strip()]
+    if not file_list and not scope_path and not is_subdir:
         return task_arg, [], None
 
-    target_spec = scope_path or "."
+    pathspecs = file_list if file_list else ([scope_path] if scope_path else ["."])
     git_base = ["git", "--no-optional-locks", "-C", str(resolved_dir), "-c", "core.quotePath=false"]
-    tracked_proc = subprocess.run(git_base + ["diff", "HEAD", "--", target_spec],
+    tracked_proc = subprocess.run(git_base + ["diff", "HEAD", "--"] + pathspecs,
                                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     parts: List[str] = []
     if tracked_proc.returncode == 0 and tracked_proc.stdout.strip():
         parts.append(tracked_proc.stdout.rstrip())
 
-    # Untracked files inside target_spec only (capped to keep diff reasonable).
     untracked_proc = subprocess.run(
-        git_base + ["ls-files", "--others", "--exclude-standard", "-z", "--", target_spec],
+        git_base + ["ls-files", "--others", "--exclude-standard", "-z", "--"] + pathspecs,
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
     )
     if untracked_proc.returncode == 0 and untracked_proc.stdout:
@@ -336,7 +375,7 @@ def prepare_scoped_task(directory: str, task_arg: str, scope_path: Optional[str]
     if not diff_content:
         return task_arg, [], None
 
-    rel_label = scope_path or str(resolved_dir.relative_to(git_root))
+    rel_label = ", ".join(file_list) if file_list else (scope_path or str(resolved_dir.relative_to(git_root)))
     fd_diff, diff_path = tempfile.mkstemp(prefix="sop-scoped-", suffix=".diff")
     os.close(fd_diff)
     Path(diff_path).write_text(diff_content + "\n", encoding="utf-8")
@@ -345,11 +384,11 @@ def prepare_scoped_task(directory: str, task_arg: str, scope_path: Optional[str]
     os.close(fd_task)
     wrapped = (
         task_text.rstrip()
-        + f"\n\n# 限定变更范围（仅 `{rel_label}`，已排除父仓库其他目录改动）\n"
+        + f"\n\n# 限定变更范围（仅 `{rel_label}`，已排除其他无关改动）\n"
         + f"待审/核对 diff 文件：{diff_path}\n"
     )
     Path(task_path).write_text(wrapped, encoding="utf-8")
-    note = f"子目录 diff 裁剪：已限定仅包含 `{rel_label}`（{len(diff_content.encode('utf-8'))} 字节），排除父仓库无关改动"
+    note = f"精准 diff 裁剪：已限定仅包含 `{rel_label}`（{len(diff_content.encode('utf-8'))} 字节），排除其他无关改动"
     return task_path, [diff_path, task_path], note
 
 
@@ -384,13 +423,16 @@ def classify_failure(returncode: int, stderr: str, patterns: Dict[str, List[str]
     return STOP, f"unexpected exit code {returncode}"
 
 
-# ---------------------------------------------------------------- streaming subprocess
+# ---------------------------------------------------------------- streaming subprocess with stall guard
 
-def run_streaming(cmd: List[str], env: Dict[str, str]) -> Tuple[int, str, str]:
-    """Run cast.py while streaming key [cast] stderr progress lines live."""
+def run_streaming(cmd: List[str], env: Dict[str, str], stall_seconds: float = 0.0) -> Tuple[int, str, str]:
+    """Run cast.py, stream key [cast] stderr lines live, and terminate early if progress log stalls."""
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, bufsize=1)
     out_chunks: List[str] = []
     err_chunks: List[str] = []
+    progress_log: Dict[str, Optional[str]] = {"path": None}
+    stalled = {"flag": False}
+    done_event = threading.Event()
 
     def read_stdout() -> None:
         assert proc.stdout is not None
@@ -402,19 +444,61 @@ def run_streaming(cmd: List[str], env: Dict[str, str]) -> Tuple[int, str, str]:
         for line in proc.stderr:
             err_chunks.append(line)
             stripped = line.strip()
+            m_log = PROGRESS_LOG_RE.search(stripped)
+            if m_log:
+                progress_log["path"] = m_log.group(1)
             if stripped.startswith("[cast]"):
                 body = stripped[len("[cast]"):].strip()
                 if LIVE_CAST_LINES.match(body):
                     log_live(f"[sop-dev] {stripped}")
 
+    def watch_stall() -> None:
+        if stall_seconds <= 0:
+            return
+        last_activity = time.time()
+        last_size = -1
+        while not done_event.wait(5.0):
+            if proc.poll() is not None:
+                return
+            p = progress_log["path"]
+            if p and os.path.exists(p):
+                try:
+                    sz = os.path.getsize(p)
+                except OSError:
+                    sz = last_size
+                if sz != last_size:
+                    last_size = sz
+                    last_activity = time.time()
+            if time.time() - last_activity >= stall_seconds:
+                stalled["flag"] = True
+                log_live(f"[sop-dev] 无进展超时（{int(stall_seconds)}s 内无新输出），终止当前尝试...")
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                return
+
     t_out = threading.Thread(target=read_stdout, daemon=True)
     t_err = threading.Thread(target=read_stderr, daemon=True)
+    t_watch = threading.Thread(target=watch_stall, daemon=True)
     t_out.start()
     t_err.start()
+    t_watch.start()
     rc = proc.wait()
+    done_event.set()
     t_out.join()
     t_err.join()
-    return rc, "".join(out_chunks), "".join(err_chunks)
+    t_watch.join()
+
+    err_text = "".join(err_chunks)
+    if stalled["flag"]:
+        err_text = err_text.rstrip() + f"\n[cast] 无进展超时（{int(stall_seconds)} 秒内无输出），已停下"
+        rc = 2
+    return rc, "".join(out_chunks), err_text
 
 
 # ---------------------------------------------------------------- git guard
@@ -441,11 +525,18 @@ def stage_avoid(args: argparse.Namespace, routing: Dict[str, Any]) -> Tuple[List
     stage = routing["stages"][args.stage]
     src = stage.get("cross_check_against")
     directory = getattr(args, "directory", None)
-    if src and directory and not args.to:
-        prev = previous_run(directory, src)
-        if prev:
-            avoid_m.append(prev["member"])
-            avoid_p.append(prev["provider"])
+    if src and not args.to:
+        if directory:
+            prev = previous_run(directory, src)
+            if prev:
+                avoid_m.append(prev["member"])
+                avoid_p.append(prev["provider"])
+        host = detect_host_member(getattr(args, "me", None))
+        if host:
+            avoid_m.append(host)
+            hp = routing.get("member_default_provider", {}).get(host)
+            if hp:
+                avoid_p.append(hp)
     return avoid_m, avoid_p
 
 
@@ -505,8 +596,8 @@ def cmd_run(args: argparse.Namespace, routing: Dict[str, Any], available: List[s
 
     effective_task = args.task
     temp_files: List[str] = []
-    if stage.get("scoped_diff") or args.scope:
-        effective_task, temp_files, diff_note = prepare_scoped_task(args.directory, args.task, args.scope)
+    if stage.get("scoped_diff") or args.scope or args.files:
+        effective_task, temp_files, diff_note = prepare_scoped_task(args.directory, args.task, args.scope, args.files)
         if diff_note:
             log_live(f"[sop-dev] {diff_note}")
 
@@ -514,6 +605,7 @@ def cmd_run(args: argparse.Namespace, routing: Dict[str, Any], available: List[s
     cd_cfg = routing.get("cooldown_minutes", {"quota": 360, "timeout": 30, "member": 60})
     writes = bool(stage.get("writes"))
     minutes = args.timeout or stage.get("timeout_minutes")
+    stall_min = args.stall_timeout if args.stall_timeout is not None else stage.get("stall_timeout_minutes", 3)
     simulated = [s.strip() for s in (args.simulate or "").split(",") if s.strip()]
     sim_msgs = routing.get("simulate_messages", {})
     skipped_members: set = set()
@@ -539,7 +631,8 @@ def cmd_run(args: argparse.Namespace, routing: Dict[str, Any], available: List[s
             if args.force:
                 cmd.append("--force")
 
-            log_live(f"[sop-dev] 尝试 {idx}/{total}: {fmt(cand)}" + (f" (timeout={minutes:g}m)" if minutes else ""))
+            timeout_info = f" (timeout={minutes:g}m, stall={stall_min:g}m)" if minutes else ""
+            log_live(f"[sop-dev] 尝试 {idx}/{total}: {fmt(cand)}{timeout_info}")
             before = git_snapshot(args.directory) if writes else None
             if args.dry_run:
                 attempt_no = len(trace)
@@ -558,7 +651,7 @@ def cmd_run(args: argparse.Namespace, routing: Dict[str, Any], available: List[s
                     env["PYTHONDONTWRITEBYTECODE"] = "1"
                 if minutes:
                     env["AGENT_CAST_TIMEOUT"] = str(minutes)
-                rc, out, err = run_streaming(cmd, env)
+                rc, out, err = run_streaming(cmd, env, stall_seconds=float(stall_min or 0) * 60.0)
 
             if rc == 0:
                 receipt = {"stage": args.stage, "primary": primary, "actual": fmt(cand),
@@ -633,6 +726,7 @@ def cmd_selftest(routing: Dict[str, Any]) -> int:
         (2, "[cast] 找不到 grok 的程序：/Users/x/.grok/bin/grok，重新跑一次 setup", MEMBER),
         (2, "[cast] 没拿到回答，原因看进度日志", MEMBER),
         (2, "[cast] 超过 10 分钟没答完，已停下：ERROR: Reconnecting... 5/5", MEMBER),
+        (2, "[cast] 无进展超时（180 秒内无输出），已停下", MEMBER),
         (3, "[cast] 护栏已触发：请先检查它动了什么，再决定这次回答还能不能用。", STOP),
         (3, "[cast] 未知的 3 退出码但无关键字", STOP),
         (2, "[cast] 一个从没见过的错误", UNKNOWN),
@@ -648,17 +742,25 @@ def cmd_selftest(routing: Dict[str, Any]) -> int:
         bad += not ok
         print(f"{'PASS' if ok else 'FAIL'}  want={want:<12} got={got:<12} reason={reason!r}")
 
-    # Test cooldown demotion in build_candidates
+    # Test cooldown demotion
     future = time.time() + 3600
-    cd = {"pair:dsh:deepseek": {"until": future, "reason": "quota: Insufficient Balance"}}
+    cd = {"pair:minimax:zhipu": {"until": future, "reason": "quota: 429"}}
     cands, notes = build_candidates(routing, ["codex", "zcode", "dsh", "minimax"], "review",
                                     routing.get("default_policy", {}), avoid_members=["codex"],
                                     avoid_providers=["openai"], cooldowns=cd)
-    cd_ok = bool(cands) and cands[0]["member"] != "dsh" and any("冷却降权" in n for n in notes)
+    cd_ok = bool(cands) and cands[0]["member"] != "codex" and any("冷却降权" in n for n in notes)
     bad += not cd_ok
     print(f"{'PASS' if cd_ok else 'FAIL'}  cooldown demotion -> first={cands[0]['member'] if cands else None}")
 
-    print(f"{len(cases) + 1 - bad}/{len(cases) + 1} passed")
+    # Test Gemini third-party compliance guard
+    bad_ok = violates_gemini_compliance("opencode", "google", "gemini-2.5-pro", routing) is True
+    good_ok = violates_gemini_compliance("antigravity", "google", "gemini-2.5-pro", routing) is False
+    comp_ok = bad_ok and good_ok
+    bad += not comp_ok
+    print(f"{'PASS' if comp_ok else 'FAIL'}  gemini compliance guard -> block_3p={bad_ok} allow_official={good_ok}")
+
+    total = len(cases) + 2
+    print(f"{total - bad}/{total} passed")
     return 1 if bad else 0
 
 
@@ -678,6 +780,7 @@ def main() -> int:
         p.add_argument("--avoid", help="额外避开的成员，逗号分隔")
         p.add_argument("--providers", help="本次只允许的服务商，逗号分隔（覆盖项目策略）")
         p.add_argument("--no-cooldown", action="store_true", help="忽略冷却状态，按原始顺位尝试")
+        p.add_argument("--me", help="当前宿主成员名（未传时自动从环境变量识别）")
 
     p_plan = sub.add_parser("plan", help="只看候选与降级顺序，不调用")
     p_plan.add_argument("stage", choices=stages)
@@ -689,18 +792,19 @@ def main() -> int:
     p_run.add_argument("directory")
     p_run.add_argument("task", help="任务描述或任务文件路径")
     common(p_run)
-    p_run.add_argument("--me")
     p_run.add_argument("--scope", help="限定 review/verify 的 diff 子路径（相对目标目录）")
+    p_run.add_argument("--files", help="限定 review/verify 仅包含指定文件（逗号分隔，相对目标目录）")
     p_run.add_argument("--allow-dirty", action="store_true")
     p_run.add_argument("--force", action="store_true")
     p_run.add_argument("--timeout", type=float, help="单次尝试最多等几分钟（覆盖环节默认值）")
+    p_run.add_argument("--stall-timeout", type=float, help="进度日志多少分钟无新输出即判卡死（0 关闭，默认 3）")
     p_run.add_argument("--dry-run", action="store_true")
     p_run.add_argument("--simulate", help="dry-run 时依次模拟失败类型，如 quota,model,member,guardrail")
 
     p_cd = sub.add_parser("cooldown", help="查看或清除冷却状态")
     p_cd.add_argument("action", nargs="?", choices=["show", "clear"], default="show")
 
-    sub.add_parser("selftest", help="离线自测失败分类与冷却降权")
+    sub.add_parser("selftest", help="离线自测失败分类、冷却降权与合规守卫")
 
     args = parser.parse_args()
     if args.subcmd == "selftest":
