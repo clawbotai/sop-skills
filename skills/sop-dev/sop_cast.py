@@ -1,0 +1,716 @@
+#!/usr/bin/env python3
+"""sop-dev: SOP orchestration wrapper over agent-cast.
+
+Features:
+- Stage -> tier pool -> ordered (member, model, provider) routing.
+- Real-time stderr progress streaming (never a silent black box).
+- Failure classification solely from agent-cast's exit code & [cast] stderr lines.
+- Short-term cooldowns for quota/timeout failures (demoted to tail, --no-cooldown to ignore).
+- Automatic subdirectory-scoped diff wrapper for review/verify inside monorepos.
+- Preserves stdout when agent-cast exit code 3 (read-only guardrail) fires.
+"""
+
+import argparse
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+ROUTING_PATH = SCRIPT_DIR / "routing.json"
+STATE_DIR = Path(os.path.expanduser("~/.config/sop-dev"))
+RUNS_PATH = STATE_DIR / "runs.json"
+COOLDOWNS_PATH = STATE_DIR / "cooldowns.json"
+POLICY_FILENAME = ".sop-dev.json"
+
+# Informational [cast] lines that must never drive classification.
+IGNORED_CAST_LINES = re.compile(r"^(已交给|不要对|.*答完了|追问或复核|已到这个场景的轮数上限|还在等|这个场景要带上改动内容)")
+# Informational [cast] lines worth forwarding live to stderr during execution.
+LIVE_CAST_LINES = re.compile(r"^(已交给|还在等|.*答完了|注意：|护栏已触发)")
+
+STOP = "stop"
+MODEL = "model"
+QUOTA = "quota"
+MEMBER = "member"
+UNKNOWN = "unknown"
+PRECONDITION = "precondition"
+
+
+def log_live(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
+
+
+def load_json(path: Path, default: Any = None) -> Any:
+    if not path.exists():
+        return default
+    with path.open("r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    tmp.replace(path)
+
+
+# ---------------------------------------------------------------- availability
+
+def detect_available_members(cast_config_path: Path) -> List[str]:
+    """Configured agent-cast members whose executable actually exists."""
+    cfg = load_json(cast_config_path, {}) or {}
+    available: List[str] = []
+    for member_id, info in cfg.get("members", {}).items():
+        cmd = info.get("cmd") or []
+        if not cmd:
+            continue
+        exe = os.path.expanduser(cmd[0])
+        if (os.path.sep in exe and os.path.exists(exe)) or (os.path.sep not in exe and shutil.which(exe)):
+            available.append(member_id)
+    return available
+
+
+# ---------------------------------------------------------------- policy
+
+def find_project_policy(directory: str) -> Tuple[Optional[Path], Dict[str, Any]]:
+    cur = Path(directory).expanduser().resolve()
+    for candidate_dir in [cur, *cur.parents]:
+        p = candidate_dir / POLICY_FILENAME
+        if p.is_file():
+            return p, load_json(p, {}) or {}
+    return None, {}
+
+
+def resolve_policy(routing: Dict[str, Any], directory: Optional[str], cli_providers: Optional[str]) -> Dict[str, Any]:
+    policy = dict(routing.get("default_policy", {}))
+    source = "routing.json:default_policy"
+    if directory:
+        path, proj = find_project_policy(directory)
+        if path:
+            policy.update(proj)
+            source = str(path)
+    if cli_providers:
+        policy["allowed_providers"] = [p.strip() for p in cli_providers.split(",") if p.strip()]
+        source = "--providers"
+    policy["_source"] = source
+    return policy
+
+
+def provider_allowed(provider: str, policy: Dict[str, Any]) -> bool:
+    allowed = policy.get("allowed_providers")
+    blocked = policy.get("blocked_providers") or []
+    if provider in blocked:
+        return False
+    if allowed:
+        return provider in allowed
+    return True
+
+
+# ---------------------------------------------------------------- run records & cooldowns
+
+def load_runs() -> Dict[str, Any]:
+    return load_json(RUNS_PATH, {}) or {}
+
+
+def record_run(directory: str, stage: str, cand: Dict[str, Any]) -> None:
+    runs = load_runs()
+    key = str(Path(directory).expanduser().resolve())
+    runs.setdefault(key, {})[stage] = {
+        "member": cand["member"],
+        "model": cand["model"],
+        "provider": cand["provider"],
+        "at": datetime.datetime.now().isoformat(timespec="seconds"),
+    }
+    save_json(RUNS_PATH, runs)
+
+
+def previous_run(directory: str, stage: str) -> Optional[Dict[str, Any]]:
+    key = str(Path(directory).expanduser().resolve())
+    return load_runs().get(key, {}).get(stage)
+
+
+def load_active_cooldowns(now: Optional[float] = None) -> Dict[str, Dict[str, Any]]:
+    now = now if now is not None else time.time()
+    raw = load_json(COOLDOWNS_PATH, {}) or {}
+    return {k: v for k, v in raw.items() if float(v.get("until", 0)) > now}
+
+
+def set_cooldown(key: str, minutes: float, reason: str) -> None:
+    if minutes <= 0:
+        return
+    data = load_active_cooldowns()
+    until = time.time() + minutes * 60.0
+    data[key] = {
+        "until": until,
+        "until_iso": datetime.datetime.fromtimestamp(until).isoformat(timespec="seconds"),
+        "reason": reason,
+    }
+    save_json(COOLDOWNS_PATH, data)
+
+
+def clear_cooldown_for(cand: Dict[str, Any]) -> None:
+    data = load_active_cooldowns()
+    changed = False
+    for key in (f"pair:{cand['member']}:{cand['provider']}", f"member:{cand['member']}"):
+        if key in data:
+            del data[key]
+            changed = True
+    if changed:
+        save_json(COOLDOWNS_PATH, data)
+
+
+def candidate_cooldown(cand: Dict[str, Any], cooldowns: Dict[str, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    return cooldowns.get(f"pair:{cand['member']}:{cand['provider']}") or cooldowns.get(f"member:{cand['member']}")
+
+
+# ---------------------------------------------------------------- candidates
+
+def build_candidates(
+    routing: Dict[str, Any],
+    available_members: List[str],
+    stage_name: str,
+    policy: Dict[str, Any],
+    override_member: Optional[str] = None,
+    override_tier: Optional[str] = None,
+    override_model: Optional[str] = None,
+    override_effort: Optional[str] = None,
+    avoid_members: Optional[List[str]] = None,
+    avoid_providers: Optional[List[str]] = None,
+    cooldowns: Optional[Dict[str, Dict[str, Any]]] = None,
+    ignore_cooldown: bool = False,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    stages = routing["stages"]
+    if stage_name not in stages:
+        raise ValueError(f"Unknown stage '{stage_name}'. Valid: {', '.join(stages)}")
+    stage = stages[stage_name]
+    target_tier = override_tier or stage["tier"]
+    prefer = list(stage.get("prefer_members", []))
+    if override_member:
+        prefer = [override_member] + [m for m in prefer if m != override_member]
+
+    avail = set(available_members)
+    notes: List[str] = []
+    out: List[Dict[str, Any]] = []
+    seen: set = set()
+    filtered_by_policy: set = set()
+
+    def add(entry: Dict[str, Any], tier_tag: str, model: Optional[str] = None, effort: Optional[str] = None) -> None:
+        member = entry["member"]
+        if avail and member not in avail:
+            return
+        provider = entry.get("provider", "unknown")
+        if not provider_allowed(provider, policy):
+            filtered_by_policy.add(f"{member}/{provider}")
+            return
+        m = model if model is not None else entry.get("model")
+        e = override_effort or effort or entry.get("effort")
+        key = (member, m, e)
+        if key in seen:
+            return
+        seen.add(key)
+        out.append({"member": member, "model": m, "effort": e, "provider": provider, "tier": tier_tag})
+
+    def pool(tier_name: str) -> None:
+        entries = routing["tiers"].get(tier_name, [])
+        for pref in prefer:
+            for entry in entries:
+                if entry["member"] == pref:
+                    add(entry, tier_name)
+        for entry in entries:
+            add(entry, tier_name)
+
+    if override_model:
+        primary = override_member or next((m for m in prefer if not avail or m in avail), None)
+        if primary:
+            provider = next((e.get("provider") for t in routing["tiers"].values() for e in t
+                             if e["member"] == primary and e.get("model") == override_model), None)
+            if provider is None:
+                provider = routing.get("member_default_provider", {}).get(primary, "unknown")
+            add({"member": primary, "model": override_model, "provider": provider},
+                target_tier, model=override_model,
+                effort=override_effort or ("high" if target_tier == "high" else "low"))
+
+    pool(target_tier)
+    if target_tier == "high" and stage.get("fallback_to_fast", True):
+        pool("fast")
+
+    # Cross-check: push candidates sharing the avoided member/provider to the end.
+    avoid_members = [m for m in (avoid_members or []) if m]
+    avoid_providers = [p for p in (avoid_providers or []) if p]
+    if (avoid_members or avoid_providers) and not override_member:
+        keep = [c for c in out if c["member"] not in avoid_members and c["provider"] not in avoid_providers]
+        tail = [c for c in out if c not in keep]
+        out = keep + tail
+        notes.append(f"交叉审查：避开 member={avoid_members or '-'} provider={avoid_providers or '-'}，"
+                     f"{len(tail)} 个同源候选已排到最后" + ("（只剩同源候选可用）" if not keep and tail else ""))
+
+    # Cooldown demotion: move recently quota/timeout-failed candidates to the end.
+    active_cd = cooldowns if cooldowns is not None else {}
+    if active_cd and not ignore_cooldown and not override_member:
+        fresh, cooled = [], []
+        cooled_labels: List[str] = []
+        now = time.time()
+        for c in out:
+            cd = candidate_cooldown(c, active_cd)
+            if cd:
+                cooled.append(c)
+                rem = max(1, int((float(cd["until"]) - now) / 60))
+                label = f"{c['member']}/{c['provider']}({cd.get('reason', 'cooldown')}, 剩{rem}m)"
+                if label not in cooled_labels:
+                    cooled_labels.append(label)
+            else:
+                fresh.append(c)
+        if cooled:
+            out = fresh + cooled
+            notes.append("冷却降权（已排到末尾，可加 --no-cooldown 忽略）：" + "、".join(cooled_labels))
+
+    if filtered_by_policy:
+        notes.append(f"服务商策略（{policy.get('_source')}）过滤掉：{sorted(filtered_by_policy)}")
+    return out, notes
+
+
+# ---------------------------------------------------------------- scoped diff for subdirectories
+
+def read_task_text(task_arg: str) -> str:
+    p = Path(task_arg)
+    if p.is_file():
+        return p.read_text(encoding="utf-8", errors="replace")
+    return task_arg
+
+
+def prepare_scoped_task(directory: str, task_arg: str, scope_path: Optional[str] = None) -> Tuple[str, List[str], Optional[str]]:
+    """If directory is a subdir of a larger git repo (or --scope is set), build a scoped .diff so
+    agent-cast skips attaching unrelated parent-repo diffs. Returns (effective_task_arg, temp_files, note)."""
+    task_text = read_task_text(task_arg)
+    if re.search(r"diff --git|^@@ |\.(?:diff|patch)\b", task_text, re.M):
+        return task_arg, [], None
+
+    resolved_dir = Path(directory).expanduser().resolve()
+    top_proc = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(resolved_dir), "rev-parse", "--show-toplevel"],
+        capture_output=True, text=True, timeout=15,
+    )
+    if top_proc.returncode != 0:
+        return task_arg, [], None
+
+    git_root = Path(top_proc.stdout.strip()).resolve()
+    is_subdir = resolved_dir != git_root
+    if not is_subdir and not scope_path:
+        return task_arg, [], None
+
+    target_spec = scope_path or "."
+    git_base = ["git", "--no-optional-locks", "-C", str(resolved_dir), "-c", "core.quotePath=false"]
+    tracked_proc = subprocess.run(git_base + ["diff", "HEAD", "--", target_spec],
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    parts: List[str] = []
+    if tracked_proc.returncode == 0 and tracked_proc.stdout.strip():
+        parts.append(tracked_proc.stdout.rstrip())
+
+    # Untracked files inside target_spec only (capped to keep diff reasonable).
+    untracked_proc = subprocess.run(
+        git_base + ["ls-files", "--others", "--exclude-standard", "-z", "--", target_spec],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+    )
+    if untracked_proc.returncode == 0 and untracked_proc.stdout:
+        for rel in [x for x in untracked_proc.stdout.split("\0") if x]:
+            fpath = resolved_dir / rel
+            if not fpath.is_file() or fpath.stat().st_size > 200_000:
+                continue
+            dproc = subprocess.run(
+                git_base + ["diff", "--no-index", "--", "/dev/null", str(fpath)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+            )
+            if dproc.stdout.strip():
+                parts.append(dproc.stdout.rstrip())
+
+    diff_content = "\n\n".join(parts).strip()
+    if not diff_content:
+        return task_arg, [], None
+
+    rel_label = scope_path or str(resolved_dir.relative_to(git_root))
+    fd_diff, diff_path = tempfile.mkstemp(prefix="sop-scoped-", suffix=".diff")
+    os.close(fd_diff)
+    Path(diff_path).write_text(diff_content + "\n", encoding="utf-8")
+
+    fd_task, task_path = tempfile.mkstemp(prefix="sop-task-", suffix=".md")
+    os.close(fd_task)
+    wrapped = (
+        task_text.rstrip()
+        + f"\n\n# 限定变更范围（仅 `{rel_label}`，已排除父仓库其他目录改动）\n"
+        + f"待审/核对 diff 文件：{diff_path}\n"
+    )
+    Path(task_path).write_text(wrapped, encoding="utf-8")
+    note = f"子目录 diff 裁剪：已限定仅包含 `{rel_label}`（{len(diff_content.encode('utf-8'))} 字节），排除父仓库无关改动"
+    return task_path, [diff_path, task_path], note
+
+
+# ---------------------------------------------------------------- classification
+
+def cast_lines(stderr: str) -> List[str]:
+    lines = []
+    for raw in stderr.splitlines():
+        raw = raw.strip()
+        if not raw.startswith("[cast]"):
+            continue
+        body = raw[len("[cast]"):].strip()
+        if IGNORED_CAST_LINES.match(body):
+            continue
+        lines.append(body)
+    return lines
+
+
+def classify_failure(returncode: int, stderr: str, patterns: Dict[str, List[str]]) -> Tuple[str, str]:
+    text = "\n".join(cast_lines(stderr))
+    for cls in (STOP, MODEL, QUOTA, MEMBER):
+        for pat in patterns.get(cls, []):
+            m = re.search(pat, text, re.I)
+            if m:
+                return cls, m.group(0)
+    if returncode == 3:
+        return STOP, "只读护栏已触发（exit 3）"
+    if returncode == 1:
+        return PRECONDITION, (text.splitlines() or ["exit 1"])[0][:160]
+    if returncode == 2:
+        return UNKNOWN, (text.splitlines() or ["exit 2, no [cast] reason"])[0][:160]
+    return STOP, f"unexpected exit code {returncode}"
+
+
+# ---------------------------------------------------------------- streaming subprocess
+
+def run_streaming(cmd: List[str], env: Dict[str, str]) -> Tuple[int, str, str]:
+    """Run cast.py while streaming key [cast] stderr progress lines live."""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, bufsize=1)
+    out_chunks: List[str] = []
+    err_chunks: List[str] = []
+
+    def read_stdout() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            out_chunks.append(line)
+
+    def read_stderr() -> None:
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            err_chunks.append(line)
+            stripped = line.strip()
+            if stripped.startswith("[cast]"):
+                body = stripped[len("[cast]"):].strip()
+                if LIVE_CAST_LINES.match(body):
+                    log_live(f"[sop-dev] {stripped}")
+
+    t_out = threading.Thread(target=read_stdout, daemon=True)
+    t_err = threading.Thread(target=read_stderr, daemon=True)
+    t_out.start()
+    t_err.start()
+    rc = proc.wait()
+    t_out.join()
+    t_err.join()
+    return rc, "".join(out_chunks), "".join(err_chunks)
+
+
+# ---------------------------------------------------------------- git guard
+
+def git_snapshot(directory: str) -> Optional[str]:
+    try:
+        proc = subprocess.run(["git", "-C", directory, "status", "--porcelain", "--untracked-files=all"],
+                              capture_output=True, text=True, timeout=30)
+    except Exception:
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+# ---------------------------------------------------------------- commands
+
+def fmt(c: Dict[str, Any]) -> str:
+    return (f"{c['member']} | provider={c['provider']} | model={c['model'] or 'default'} | "
+            f"effort={c['effort'] or 'default'} | tier={c['tier']}")
+
+
+def stage_avoid(args: argparse.Namespace, routing: Dict[str, Any]) -> Tuple[List[str], List[str]]:
+    avoid_m = [m.strip() for m in (args.avoid or "").split(",") if m.strip()]
+    avoid_p: List[str] = []
+    stage = routing["stages"][args.stage]
+    src = stage.get("cross_check_against")
+    directory = getattr(args, "directory", None)
+    if src and directory and not args.to:
+        prev = previous_run(directory, src)
+        if prev:
+            avoid_m.append(prev["member"])
+            avoid_p.append(prev["provider"])
+    return avoid_m, avoid_p
+
+
+def cmd_cooldown(args: argparse.Namespace) -> int:
+    if args.action == "clear":
+        if COOLDOWNS_PATH.exists():
+            COOLDOWNS_PATH.unlink()
+        print("[sop-dev] 已清除全部冷却状态")
+        return 0
+    active = load_active_cooldowns()
+    if not active:
+        print("[sop-dev] 当前没有处于冷却期的候选")
+        return 0
+    now = time.time()
+    for k, v in active.items():
+        rem = max(1, int((float(v["until"]) - now) / 60))
+        print(f"- {k} | 剩余 {rem} 分钟 (至 {v.get('until_iso')}) | 原因: {v.get('reason')}")
+    return 0
+
+
+def cmd_plan(args: argparse.Namespace, routing: Dict[str, Any], available: List[str]) -> int:
+    policy = resolve_policy(routing, args.directory, args.providers)
+    avoid_m, avoid_p = stage_avoid(args, routing)
+    cooldowns = load_active_cooldowns()
+    cands, notes = build_candidates(
+        routing, available, args.stage, policy, args.to, args.tier,
+        args.model, args.effort, avoid_m, avoid_p,
+        cooldowns=cooldowns, ignore_cooldown=args.no_cooldown,
+    )
+    stage = routing["stages"][args.stage]
+    print(f"[sop-dev] stage={args.stage} ({stage['label']}) scene={stage['scene']} available={available}")
+    for n in notes:
+        print(f"[sop-dev] {n}")
+    for i, c in enumerate(cands, 1):
+        print(f"  {i}. {fmt(c)}")
+    if not cands:
+        print("[sop-dev] 没有可用候选（检查服务商策略或成员安装情况）")
+        return 2
+    return 0
+
+
+def cmd_run(args: argparse.Namespace, routing: Dict[str, Any], available: List[str]) -> int:
+    stage = routing["stages"][args.stage]
+    policy = resolve_policy(routing, args.directory, args.providers)
+    avoid_m, avoid_p = stage_avoid(args, routing)
+    cooldowns = load_active_cooldowns()
+    cands, notes = build_candidates(
+        routing, available, args.stage, policy, args.to, args.tier,
+        args.model, args.effort, avoid_m, avoid_p,
+        cooldowns=cooldowns, ignore_cooldown=args.no_cooldown,
+    )
+    for n in notes:
+        log_live(f"[sop-dev] {n}")
+    if not cands:
+        log_live("[sop-dev] ERROR: 没有可用候选（服务商策略过滤后为空，或成员未安装）")
+        return 2
+
+    effective_task = args.task
+    temp_files: List[str] = []
+    if stage.get("scoped_diff") or args.scope:
+        effective_task, temp_files, diff_note = prepare_scoped_task(args.directory, args.task, args.scope)
+        if diff_note:
+            log_live(f"[sop-dev] {diff_note}")
+
+    patterns = routing["failure_patterns"]
+    cd_cfg = routing.get("cooldown_minutes", {"quota": 360, "timeout": 30, "member": 60})
+    writes = bool(stage.get("writes"))
+    minutes = args.timeout or stage.get("timeout_minutes")
+    simulated = [s.strip() for s in (args.simulate or "").split(",") if s.strip()]
+    sim_msgs = routing.get("simulate_messages", {})
+    skipped_members: set = set()
+    skipped_pairs: set = set()
+    trace: List[str] = []
+    primary = fmt(cands[0])
+    total = len(cands)
+
+    try:
+        for idx, cand in enumerate(cands, 1):
+            if cand["member"] in skipped_members or (cand["member"], cand["provider"]) in skipped_pairs:
+                continue
+            cmd = [sys.executable, os.path.expanduser(routing["cast_script"]), "run", stage["scene"], args.directory, effective_task,
+                   "--to", cand["member"]]
+            if cand["model"]:
+                cmd += ["--model", cand["model"]]
+            if cand["effort"]:
+                cmd += ["--effort", cand["effort"]]
+            if args.me:
+                cmd += ["--me", args.me]
+            if args.allow_dirty:
+                cmd.append("--allow-dirty")
+            if args.force:
+                cmd.append("--force")
+
+            log_live(f"[sop-dev] 尝试 {idx}/{total}: {fmt(cand)}" + (f" (timeout={minutes:g}m)" if minutes else ""))
+            before = git_snapshot(args.directory) if writes else None
+            if args.dry_run:
+                attempt_no = len(trace)
+                if attempt_no < len(simulated):
+                    kind = simulated[attempt_no]
+                    if kind == "guardrail":
+                        rc, out, err = 3, "(dry-run guardrail answer preserved)", f"[cast] {sim_msgs.get(kind, '护栏已触发')}"
+                    else:
+                        rc, out, err = (1 if kind == "precondition" else 2), "", f"[cast] {sim_msgs.get(kind, kind)}"
+                else:
+                    rc, out, err = 0, "(dry-run answer)", ""
+                print(f"[sop-dev][dry-run] {' '.join(cmd)}")
+            else:
+                env = dict(os.environ)
+                if not writes:
+                    env["PYTHONDONTWRITEBYTECODE"] = "1"
+                if minutes:
+                    env["AGENT_CAST_TIMEOUT"] = str(minutes)
+                rc, out, err = run_streaming(cmd, env)
+
+            if rc == 0:
+                receipt = {"stage": args.stage, "primary": primary, "actual": fmt(cand),
+                           "switched": bool(trace), "trace": trace, "policy": policy.get("_source")}
+                print(f"[sop-dev] stage={args.stage} ({stage['label']}) actual={fmt(cand)} switched={bool(trace)}")
+                if trace:
+                    print("[sop-dev] fallback_trace=" + " ; ".join(trace))
+                print("[sop-dev] receipt=" + json.dumps(receipt, ensure_ascii=False))
+                if not args.dry_run:
+                    record_run(args.directory, args.stage, cand)
+                    clear_cooldown_for(cand)
+                print("--- OUTPUT ---")
+                print(out.rstrip())
+                return 0
+
+            cls, reason = classify_failure(rc, err, patterns)
+            trace.append(f"{cand['member']}/{cand['provider']}/{cand['model'] or 'default'} -> {cls}: {reason}")
+
+            if cls in (STOP, PRECONDITION):
+                return fail_out(f"停止，不自动切换（{cls}）：{reason}", trace, err, rc, preserved_stdout=out if rc == 3 else "")
+
+            if writes and not args.dry_run:
+                after = git_snapshot(args.directory)
+                if before is not None and after is not None and after != before:
+                    return fail_out("停止：失败的这次尝试已经改动了目录，自动切换会让下一个 Agent 接着半成品干。"
+                                    "请先检查或还原改动再重跑。", trace, err, rc)
+
+            if cls == QUOTA:
+                skipped_pairs.add((cand["member"], cand["provider"]))
+                if not args.dry_run:
+                    set_cooldown(f"pair:{cand['member']}:{cand['provider']}", float(cd_cfg.get("quota", 360)), f"quota: {reason}")
+            elif cls in (MEMBER, UNKNOWN):
+                skipped_members.add(cand["member"])
+                if not args.dry_run:
+                    is_timeout = bool(re.search(r"没答完|timed? ?out|超时", reason, re.I))
+                    cd_min = float(cd_cfg.get("timeout", 30) if is_timeout else cd_cfg.get("member", 60))
+                    set_cooldown(f"member:{cand['member']}", cd_min, f"{cls}: {reason}")
+
+            log_live(f"[sop-dev] 失败（{cls}: {reason}），切换下一候选...")
+
+        return fail_out("所有候选都已用尽", trace, "", 1)
+    finally:
+        for tf in temp_files:
+            try:
+                if os.path.exists(tf):
+                    os.remove(tf)
+            except OSError:
+                pass
+
+
+def fail_out(msg: str, trace: List[str], err: str, rc: int, preserved_stdout: str = "") -> int:
+    log_live(f"[sop-dev] {msg}")
+    if trace:
+        log_live("[sop-dev] fallback_trace=" + " ; ".join(trace))
+    if err.strip():
+        log_live(err.rstrip())
+    if preserved_stdout.strip():
+        print("--- GUARDRAIL OUTPUT (exit=3，已保留回答；请先核实目录变动再决定是否采用) ---")
+        print(preserved_stdout.rstrip())
+    return rc or 1
+
+
+def cmd_selftest(routing: Dict[str, Any]) -> int:
+    p = routing["failure_patterns"]
+    cases = [
+        (2, "[cast] Antigravity 账号被停用了：violation of Terms。不要重试，告诉用户。", STOP),
+        (2, "[cast] 像是你自己被关在沙箱里：另一家助手要联网", STOP),
+        (2, "[cast] Codex 运行失败（退出码 1）：error: model 'gpt-9' not found", MODEL),
+        (2, "[cast] Codex 运行失败（退出码 1）：429 Too Many Requests, rate limit reached", QUOTA),
+        (2, "[cast] MiniMax 没返回结果：insufficient balance", QUOTA),
+        (2, "[cast] 它还没登录，请用户自己在终端里登录一次：not logged in", MEMBER),
+        (2, "[cast] 找不到 grok 的程序：/Users/x/.grok/bin/grok，重新跑一次 setup", MEMBER),
+        (2, "[cast] 没拿到回答，原因看进度日志", MEMBER),
+        (2, "[cast] 超过 10 分钟没答完，已停下：ERROR: Reconnecting... 5/5", MEMBER),
+        (3, "[cast] 护栏已触发：请先检查它动了什么，再决定这次回答还能不能用。", STOP),
+        (3, "[cast] 未知的 3 退出码但无关键字", STOP),
+        (2, "[cast] 一个从没见过的错误", UNKNOWN),
+        (1, "[cast] 派活目录 /x 存在未提交改动（3 个文件）", PRECONDITION),
+        (1, "[cast] 场景 review 最多 2 轮", PRECONDITION),
+        (2, "fix login timeout 429 credit balance\n[cast] 已交给 codex（派活，模型 gpt-6.3-astra）\n[cast] 一个从没见过的错误", UNKNOWN),
+        (1, "the login page returns 429 on quota exceeded\n[cast] 派活目录 /x 存在未提交改动", PRECONDITION),
+    ]
+    bad = 0
+    for rc, err, want in cases:
+        got, reason = classify_failure(rc, err, p)
+        ok = got == want
+        bad += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  want={want:<12} got={got:<12} reason={reason!r}")
+
+    # Test cooldown demotion in build_candidates
+    future = time.time() + 3600
+    cd = {"pair:dsh:deepseek": {"until": future, "reason": "quota: Insufficient Balance"}}
+    cands, notes = build_candidates(routing, ["codex", "zcode", "dsh", "minimax"], "review",
+                                    routing.get("default_policy", {}), avoid_members=["codex"],
+                                    avoid_providers=["openai"], cooldowns=cd)
+    cd_ok = bool(cands) and cands[0]["member"] != "dsh" and any("冷却降权" in n for n in notes)
+    bad += not cd_ok
+    print(f"{'PASS' if cd_ok else 'FAIL'}  cooldown demotion -> first={cands[0]['member'] if cands else None}")
+
+    print(f"{len(cases) + 1 - bad}/{len(cases) + 1} passed")
+    return 1 if bad else 0
+
+
+def main() -> int:
+    routing = load_json(ROUTING_PATH)
+    available = detect_available_members(Path(os.path.expanduser(routing["cast_config"])))
+    stages = list(routing["stages"].keys())
+
+    parser = argparse.ArgumentParser(description="sop-dev: SOP wrapper for agent-cast.")
+    sub = parser.add_subparsers(dest="subcmd", required=True)
+
+    def common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--to", help="首选成员（显式指定后不再做交叉审查避让与冷却降权）")
+        p.add_argument("--tier", choices=["high", "fast"])
+        p.add_argument("--model")
+        p.add_argument("--effort")
+        p.add_argument("--avoid", help="额外避开的成员，逗号分隔")
+        p.add_argument("--providers", help="本次只允许的服务商，逗号分隔（覆盖项目策略）")
+        p.add_argument("--no-cooldown", action="store_true", help="忽略冷却状态，按原始顺位尝试")
+
+    p_plan = sub.add_parser("plan", help="只看候选与降级顺序，不调用")
+    p_plan.add_argument("stage", choices=stages)
+    p_plan.add_argument("directory", nargs="?", help="目标目录（用于读取项目策略与上次开发记录）")
+    common(p_plan)
+
+    p_run = sub.add_parser("run", help="执行一个环节，失败时按规则自动切换")
+    p_run.add_argument("stage", choices=stages)
+    p_run.add_argument("directory")
+    p_run.add_argument("task", help="任务描述或任务文件路径")
+    common(p_run)
+    p_run.add_argument("--me")
+    p_run.add_argument("--scope", help="限定 review/verify 的 diff 子路径（相对目标目录）")
+    p_run.add_argument("--allow-dirty", action="store_true")
+    p_run.add_argument("--force", action="store_true")
+    p_run.add_argument("--timeout", type=float, help="单次尝试最多等几分钟（覆盖环节默认值）")
+    p_run.add_argument("--dry-run", action="store_true")
+    p_run.add_argument("--simulate", help="dry-run 时依次模拟失败类型，如 quota,model,member,guardrail")
+
+    p_cd = sub.add_parser("cooldown", help="查看或清除冷却状态")
+    p_cd.add_argument("action", nargs="?", choices=["show", "clear"], default="show")
+
+    sub.add_parser("selftest", help="离线自测失败分类与冷却降权")
+
+    args = parser.parse_args()
+    if args.subcmd == "selftest":
+        return cmd_selftest(routing)
+    if args.subcmd == "cooldown":
+        return cmd_cooldown(args)
+    if args.subcmd == "plan":
+        return cmd_plan(args, routing, available)
+    return cmd_run(args, routing, available)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

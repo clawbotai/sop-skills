@@ -1,0 +1,138 @@
+{
+  "version": 3,
+  "cast_script": "~/.gemini/config/skills/agent-cast/cast.py",
+  "cast_config": "~/.config/agent-cast/config.json",
+
+  "default_policy": {
+    "allowed_providers": null,
+    "blocked_providers": []
+  },
+
+  "cooldown_minutes": {
+    "quota": 360,
+    "timeout": 30,
+    "member": 60
+  },
+
+  "member_default_provider": {
+    "codex": "openai",
+    "zcode": "zhipu",
+    "minimax": "minimax",
+    "dsh": "deepseek"
+  },
+
+  "failure_patterns": {
+    "stop": [
+      "violation of terms",
+      "terms of service",
+      "账号被停用",
+      "permission_denied",
+      "suspend",
+      "banned",
+      "不要重试，告诉用户",
+      "沙箱",
+      "eperm|eacces|operation not permitted",
+      "不能再往下派",
+      "护栏已触发"
+    ],
+    "model": [
+      "model[^\\n]{0,40}(not found|does not exist|not supported|unsupported|invalid|unknown)",
+      "(unknown|invalid|unsupported) model",
+      "模型[^\\n]{0,20}(不存在|不支持|无效|填错)"
+    ],
+    "quota": [
+      "\\b429\\b",
+      "rate[ _-]?limit",
+      "too many requests",
+      "quota",
+      "resource[_ ]exhausted",
+      "insufficient[_ ](balance|credit|quota|funds)",
+      "credit",
+      "billing",
+      "余额",
+      "额度",
+      "限流"
+    ],
+    "member": [
+      "login|sign.?in|登录|authenticat|unauthori[sz]ed|api.?key|not logged in",
+      "找不到[^\\n]{0,20}的程序",
+      "timed? ?out|超时",
+      "connection refused|econnrefused|enotfound|network",
+      "没返回结果|没给回答|没拿到回答|没答完"
+    ]
+  },
+
+  "simulate_messages": {
+    "stop": "Antigravity 账号被停用了：violation of Terms。不要重试，告诉用户。",
+    "guardrail": "护栏已触发：请先检查它动了什么，再决定这次回答还能不能用。",
+    "model": "Codex 运行失败（退出码 1）：model 'x' not found",
+    "quota": "运行失败：429 Too Many Requests, rate limit reached",
+    "member": "它还没登录，请用户自己在终端里登录一次",
+    "unknown": "一个从没见过的错误",
+    "precondition": "派活目录 存在未提交改动"
+  },
+
+  "tiers": {
+    "high": [
+      {"member": "codex", "provider": "openai", "model": "gpt-6.3-astra", "effort": "high"},
+      {"member": "codex", "provider": "openai", "model": "gpt-6.2-sol", "effort": "high"},
+      {"member": "codex", "provider": "openai", "model": null, "effort": "high"},
+      {"member": "zcode", "provider": "zhipu", "model": null, "effort": "high"},
+      {"member": "minimax", "provider": "zhipu", "model": "custom_provider:zhipu-ai-coding-plan/glm-5.4", "effort": "high"},
+      {"member": "minimax", "provider": "minimax", "model": "minimax/MiniMax-M4", "effort": "high"},
+      {"member": "dsh", "provider": "deepseek", "model": "[\"deepseek-official\",\"deepseek-v4-pro\"]", "effort": "high"}
+    ],
+    "fast": [
+      {"member": "minimax", "provider": "zhipu", "model": "custom_provider:zhipu-ai-coding-plan/glm-5.3-flash", "effort": "low"},
+      {"member": "minimax", "provider": "minimax", "model": "minimax/MiniMax-M3.1-Flash", "effort": "low"},
+      {"member": "zcode", "provider": "zhipu", "model": null, "effort": "low"},
+      {"member": "dsh", "provider": "deepseek", "model": "[\"deepseek-official\",\"deepseek-v4-flash\"]", "effort": "low"},
+      {"member": "dsh", "provider": "zhipu", "model": "[\"zai-coding-cn\",\"glm-5.3-flash\"]", "effort": "low"},
+      {"member": "codex", "provider": "openai", "model": null, "effort": "low"}
+    ]
+  },
+
+  "stages": {
+    "research": {
+      "label": "调研",
+      "scene": "plan",
+      "tier": "high",
+      "writes": false,
+      "scoped_diff": false,
+      "timeout_minutes": 10,
+      "prefer_members": ["codex", "zcode", "minimax", "dsh"],
+      "fallback_to_fast": true
+    },
+    "dev": {
+      "label": "开发",
+      "scene": "work",
+      "tier": "high",
+      "writes": true,
+      "scoped_diff": false,
+      "timeout_minutes": 25,
+      "prefer_members": ["codex", "zcode", "minimax", "dsh"],
+      "fallback_to_fast": true
+    },
+    "review": {
+      "label": "Review",
+      "scene": "review",
+      "tier": "high",
+      "writes": false,
+      "scoped_diff": true,
+      "timeout_minutes": 10,
+      "cross_check_against": "dev",
+      "prefer_members": ["zcode", "minimax", "dsh", "codex"],
+      "fallback_to_fast": true
+    },
+    "verify": {
+      "label": "验证",
+      "scene": "verify",
+      "tier": "fast",
+      "writes": false,
+      "scoped_diff": true,
+      "timeout_minutes": 8,
+      "prefer_members": ["minimax", "zcode", "dsh", "codex"],
+      "fallback_to_fast": true
+    }
+  }
+}
