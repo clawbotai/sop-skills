@@ -57,3 +57,7 @@ bash -n install.sh
 python3 -m unittest discover -s tests -v
 python3 skills/sop-dev/sop_cast.py selftest
 ```
+
+## License
+
+[MIT](LICENSE)
