@@ -32,7 +32,8 @@ chmod +x install.sh
 ```
 
 脚本会将：
-- `skills/<name>` 同步到 `~/.gemini/config/skills/<name>`
+- `skills/<name>` 同步到主目录 `~/.agents/skills/<name>`
+- 自动软链到本机已安装的各 Agent 工具目录（`~/.gemini/config/skills`、`~/.codex/skills`、`~/.claude/skills`、`~/.zcode/skills`、`~/.dsh/skills`）
 - `skills/<name>/scenes/*` 同步到 `~/.config/agent-cast/scenes/`
 
 ## 自测
