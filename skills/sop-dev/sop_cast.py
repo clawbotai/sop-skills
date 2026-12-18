@@ -540,6 +540,38 @@ def stage_avoid(args: argparse.Namespace, routing: Dict[str, Any]) -> Tuple[List
     return avoid_m, avoid_p
 
 
+def probe_dsh_desktop_models() -> Dict[str, List[str]]:
+    """Read model IDs from ~/.dsh/profiles/desktop/cordis.patch.yml (never touches credentials)."""
+    patch_path = Path(os.path.expanduser("~/.dsh/profiles/desktop/cordis.patch.yml"))
+    if not patch_path.is_file():
+        return {}
+    text = patch_path.read_text(encoding="utf-8", errors="replace")
+    sections: Dict[str, List[str]] = {}
+    current_plugin = ""
+    current_provider = ""
+    for line in text.splitlines():
+        m_plug = re.match(r"^\s{2}name:\s*[\"']?([^\"'\n]+)[\"']?", line)
+        if m_plug:
+            current_plugin = m_plug.group(1).strip()
+            current_provider = ""
+            continue
+        if current_plugin == "@deepseek-ai/dsh-llm-pi-ai":
+            m_prov = re.match(r"^\s{6}([A-Za-z0-9_.-]+):\s*$", line)
+            if m_prov:
+                current_provider = m_prov.group(1)
+                continue
+            m_id = re.match(r"^\s{10,12}-\s*id:\s*[\"']?([^\"'\n]+)[\"']?", line)
+            if m_id and current_provider:
+                sections.setdefault("dsh-llm-pi-ai", []).append(f'["{current_provider}","{m_id.group(1).strip()}"]')
+        elif current_plugin == "dsh-connect-workbuddy":
+            m_id = re.match(r"^\s{10}-\s*id:\s*[\"']?([^\"'\n]+)[\"']?", line)
+            if m_id:
+                mid = m_id.group(1).strip()
+                if mid not in sections.get("dsh-connect-workbuddy", []):
+                    sections.setdefault("dsh-connect-workbuddy", []).append(mid)
+    return sections
+
+
 def cmd_probe(args: argparse.Namespace, routing: Dict[str, Any], available: List[str]) -> int:
     """Probe available models and effort levels for all installed agent-cast members."""
     cast_script = os.path.expanduser(routing["cast_script"])
@@ -568,7 +600,7 @@ def cmd_probe(args: argparse.Namespace, routing: Dict[str, Any], available: List
         stale = [m for m in configured if discovered and m not in discovered]
         extra = [m for m in discovered if m not in configured]
         member_cds = [k for k in cooldowns if k == f"member:{member}" or k.startswith(f"pair:{member}:")]
-        report[member] = {
+        entry: Dict[str, Any] = {
             "auto_list": bool(discovered),
             "discovered_models": discovered,
             "efforts": efforts,
@@ -577,6 +609,11 @@ def cmd_probe(args: argparse.Namespace, routing: Dict[str, Any], available: List
             "unconfigured_available": extra,
             "active_cooldowns": member_cds,
         }
+        if member == "dsh":
+            desktop_sections = probe_dsh_desktop_models()
+            if desktop_sections:
+                entry["desktop_profile_models"] = desktop_sections
+        report[member] = entry
 
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -595,6 +632,9 @@ def cmd_probe(args: argparse.Namespace, routing: Dict[str, Any], available: List
             print("  可用模型: 该工具不支持自动列举（沿用 routing.json 或默认模型）")
         if info["configured_in_routing"]:
             print(f"  routing.json 已配: {', '.join(info['configured_in_routing'])}")
+        if info.get("desktop_profile_models"):
+            for sec, mods in info["desktop_profile_models"].items():
+                print(f"  desktop profile ({sec}, {len(mods)}): {', '.join(mods)}")
     return 0
 
 
